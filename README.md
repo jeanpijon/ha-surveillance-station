@@ -120,6 +120,20 @@ aspect_ratio: 4 / 3
 | `ptz` | `true` | Show pan/tilt/zoom controls and presets in the live view, for cameras with PTZ control in Surveillance Station |
 | `transparent` | `false` | No card background, border or shadow |
 | `aspect_ratio` | `4 / 3` | Aspect ratio of the video area |
+| `cameras` | – | Several cameras in one card: a list of `{entity, live_entity, name}` (or just sensor ids) shown as buttons above the video. Switching keeps the moment you were watching. Use it instead of `entity` / `live_entity`. `camera: 2` starts on the second one |
+| `first_chunk` | `0` | Seconds of the first piece after a jump on the timeline (0 = same as `chunk`). A short first piece starts playing sooner; the following pieces use `chunk` |
+| `fetch_time` | `0` | Seconds a backend needs to prepare one piece (0 = off). When playback is fast enough to use up the current piece in less than this, the next piece is requested early |
+
+### Using the card with another recorder
+
+The card does not talk to Surveillance Station itself. It reads two attributes from the sensor it is bound to, and falls back to the Surveillance Station values when they are missing, so another integration can drive it (this is how [Uniview NVR](https://github.com/jeanpijon/homeassistant-uniview) uses it):
+
+| Attribute of the sensor | Default | Meaning |
+|---|---|---|
+| `entry_id`, `camera_id` | – | Filled into the two templates below; both required |
+| `timeline_ws` | `surveillance_station/timeline` | Websocket command, called with `{entry_id, camera_id, start, end}` (UTC seconds). It answers `{start, end, now, recordings: [[start, end]…], events: [{start, end, types: []}…], pre_roll}` |
+| `play_url` | `/api/surveillance_station/play/{entry_id}/{camera_id}/{start}_{duration}.mp4` | Address of one piece of recording, a complete MP4 that supports `Range` requests. `{start}` is a whole UTC second. It is signed with `auth/sign_path` before it is played |
+| `event_id`, `active` | – | When either changes, the card reloads the end of the timeline |
 
 **Using the timeline**: drag the bar to scroll through time and release to play from the white line, or tap a spot. Use the mouse wheel or the + / − buttons to zoom. Use the full screen button or double-tap the video to view it full screen.
 

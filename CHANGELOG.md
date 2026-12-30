@@ -5,6 +5,12 @@ Each release on GitHub uses the section of its version as release notes.
 
 ## [Unreleased]
 
+### Added (fork of jeanpijon, `0.4.6-jp.1`)
+- The card takes the websocket command and the clip address from the attributes `timeline_ws` and `play_url` of its sensor, so another recorder can feed it (Surveillance Station stays the default).
+- `cameras`: one card for several cameras, with buttons to switch between them at the same moment.
+- `first_chunk` and `fetch_time`: a short first piece after a jump, and the next piece requested early when playing fast.
+- Czech translation of the card.
+
 ## [0.4.6] - 2026-12-23
 
 ### Changed

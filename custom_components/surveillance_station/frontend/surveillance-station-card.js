@@ -1,5 +1,5 @@
 /* Surveillance Station card: live view + scrollable timeline like DS cam. */
-const SS_CARD_VERSION = "0.4.6";
+const SS_CARD_VERSION = "0.4.6-jp.1";
 // English defaults. Translations live in ./translations/<language>.json (contributions welcome).
 const SS_EN = {
   title: "Camera",
@@ -57,6 +57,10 @@ async function ssLoadLang(lang) {
 const SS_STEPS = [10, 30, 60, 120, 300, 600, 900, 1800, 3600, 7200, 10800, 21600, 43200];
 const SS_ZOOMS = [300, 900, 1800, 3600, 7200, 14400, 28800, 43200, 86400];
 const SS_FETCH_PAD = 6 * 3600;
+// Synology Surveillance Station defaults; a backend overrides them with the attributes `timeline_ws` and `play_url`
+// of the sensor the card is bound to ({entry_id} {camera_id} {start} {duration} are filled in).
+const SS_WS_TYPE = "surveillance_station/timeline";
+const SS_PLAY_URL = "/api/surveillance_station/play/{entry_id}/{camera_id}/{start}_{duration}.mp4";
 
 const ssEsc = (s) =>
   String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
@@ -95,19 +99,28 @@ const svg = (p) => `<svg viewBox="0 0 24 24"><path d="${p}"/></svg>`;
 
 class SurveillanceStationCard extends HTMLElement {
   setConfig(config) {
-    if (!config || !config.entity) {
-      throw new Error("Set 'entity' (the sensor.<camera>_last_event entity of this integration)");
+    if (!config || (!config.entity && !config.cameras?.length)) {
+      throw new Error("Set 'entity' (the sensor.<camera>_last_event entity of this integration) or 'cameras'");
     }
     // English options; the Dutch names of version 0.2 are still accepted.
     this._config = {
       zoom: 7200,
       chunk: 60,
+      // piece length after a jump on the timeline (a short first piece starts sooner); 0 = same as `chunk`
+      first_chunk: 0,
+      // seconds the backend needs to prepare one piece; the next piece is requested early enough for it (0 = off)
+      fetch_time: 0,
       ...config,
       muted: config.muted ?? config.gedempt ?? false,
       ptz: config.ptz ?? true,
       transparent: config.transparent ?? config.transparant ?? false,
       aspect_ratio: config.aspect_ratio ?? config.verhouding ?? "4 / 3",
     };
+    // One camera (`entity` + `live_entity`) or several (`cameras: [{entity, live_entity, name}]`) with a selector.
+    this._cams = (config.cameras?.length ? config.cameras : [{ entity: config.entity, live_entity: config.live_entity }]).map(
+      (cam) => (typeof cam === "string" ? { entity: cam } : { ...cam })
+    );
+    this._cam = Math.min(Math.max(0, (config.camera ?? 1) - 1), this._cams.length - 1);
     this._t = SS_EN;
     this._span = this._config.zoom;
     this._recs = [];
@@ -116,6 +129,7 @@ class SurveillanceStationCard extends HTMLElement {
     this._mode = "idle";
     this._cursor = Date.now() / 1000;
     this._signed = new Map();
+    this._gen = 0;
     this._speed = 1;
     this._z = { s: 1, x: 0, y: 0 };
     this._pv = null;
@@ -143,12 +157,15 @@ class SurveillanceStationCard extends HTMLElement {
     this._hass = hass;
     if (!this._built) this._build();
     if (this._liveEl) this._liveEl.hass = hass;
-    const st = hass.states[this._config.entity];
+    const st = hass.states[this._entity];
     if (!st) {
       this._setMsg(this._t.entity_missing);
       return;
     }
     this._entryId = st.attributes.entry_id;
+    // The integration says which websocket command and clip address serve this camera (Synology is the default).
+    this._wsType = st.attributes.timeline_ws || SS_WS_TYPE;
+    this._playTemplate = st.attributes.play_url || SS_PLAY_URL;
     this._updatePtz();
     this._cameraId = st.attributes.camera_id;
     const evKey = `${st.attributes.event_id}|${st.attributes.active}`;
@@ -158,7 +175,11 @@ class SurveillanceStationCard extends HTMLElement {
       if (this._entryId && this._cameraId !== undefined) {
         if (!wasSet) {
           this._loadAround(this._cursor, true);
-          if (this._config.live_entity) this._goLive();
+          if (this._resumeAt) {
+            const t = this._resumeAt;
+            this._resumeAt = null;
+            this._playAt(t);
+          } else if (this._liveEntity) this._goLive();
           else this._setMsg(this._t.choose_time);
         } else {
           this._refreshTail();
@@ -190,6 +211,14 @@ class SurveillanceStationCard extends HTMLElement {
     if (this._ro2) this._ro2.disconnect();
   }
 
+  get _entity() {
+    return this._cams[this._cam].entity;
+  }
+
+  get _liveEntity() {
+    return this._cams[this._cam].live_entity;
+  }
+
   getCardSize() {
     return 8;
   }
@@ -219,6 +248,11 @@ class SurveillanceStationCard extends HTMLElement {
         .head{display:flex;align-items:center;justify-content:space-between;padding:12px 16px 8px;}
         .title{font-weight:600;font-size:16px;}
         .sub{font-size:12px;color:var(--secondary-text-color);}
+        .cams{display:flex;gap:6px;padding:0 12px 8px;overflow-x:auto;}
+        .cams[hidden]{display:none;}
+        .cam{flex:0 0 auto;border:none;border-radius:16px;padding:5px 12px;cursor:pointer;font:600 13px system-ui,sans-serif;
+          background:var(--secondary-background-color,rgba(127,127,127,.2));color:var(--primary-text-color);}
+        .cam.on{background:var(--primary-color,#1976d2);color:#fff;}
         .stage{position:relative;aspect-ratio:${c.aspect_ratio};background:#000;margin:0 12px;border-radius:var(--ha-card-border-radius,16px);overflow:hidden;}
         .stage{touch-action:pan-y;user-select:none;-webkit-user-select:none;}
         .stage.zoomed{touch-action:none;cursor:grab;}
@@ -274,6 +308,9 @@ class SurveillanceStationCard extends HTMLElement {
       </style>
       <ha-card>
         <div class="head"><div class="title">${ssEsc(c.title || T.title)}</div><div class="sub"></div></div>
+        <div class="cams"${this._cams.length > 1 ? "" : " hidden"}>${this._cams
+          .map((cam, i) => `<button class="cam${i === this._cam ? " on" : ""}" data-i="${i}">${ssEsc(cam.name || cam.entity)}</button>`)
+          .join("")}</div>
         <div class="stage">
           <div class="view"></div>
           <div class="badge" hidden></div>
@@ -346,7 +383,7 @@ class SurveillanceStationCard extends HTMLElement {
     this._btnSnd.addEventListener("click", () => this._toggleSound());
     this._btnLive = $(".live");
     if (this._ro) this._ro.observe(this._canvas);
-    if (!this._config.live_entity) this._btnLive.style.display = "none";
+    if (!this._liveEntity) this._btnLive.style.display = "none";
 
     this._btnPlay.addEventListener("click", () => this._togglePlay());
     this._btnSpeed.addEventListener("click", () => this._cycleSpeed());
@@ -364,6 +401,9 @@ class SurveillanceStationCard extends HTMLElement {
     $(".next").addEventListener("click", () => this._jumpEvent(1));
     $(".back").addEventListener("click", () => this._playAt(this._cursor - 10));
     $(".fwd").addEventListener("click", () => this._playAt(this._cursor + 10));
+    for (const btn of this.shadowRoot.querySelectorAll(".cam")) {
+      btn.addEventListener("click", () => this._selectCamera(Number(btn.dataset.i)));
+    }
     this._bindTimeline();
     this._draw();
   }
@@ -371,7 +411,7 @@ class SurveillanceStationCard extends HTMLElement {
   // ------------------------------------------------------------ data
   async _ws(start, end) {
     return this._hass.callWS({
-      type: "surveillance_station/timeline",
+      type: this._wsType || SS_WS_TYPE,
       entry_id: this._entryId,
       camera_id: this._cameraId,
       start,
@@ -403,6 +443,7 @@ class SurveillanceStationCard extends HTMLElement {
     if (!force && this._lastLoad && Date.now() - this._lastLoad < 5000) return;
     this._lastLoad = Date.now();
     this._loading = true;
+    const gen = this._gen;
     try {
       let start = needStart - SS_FETCH_PAD;
       let end = Math.min(now, needEnd + SS_FETCH_PAD);
@@ -410,21 +451,27 @@ class SurveillanceStationCard extends HTMLElement {
         if (needStart < this._loaded.start) end = this._loaded.start + 60;
         else start = this._loaded.end - 60;
       }
-      this._merge(await this._ws(start, end));
+      const data = await this._ws(start, end);
+      if (gen === this._gen) this._merge(data);
     } catch (err) {
-      this._sub.textContent = this._t.timeline_failed;
+      if (gen === this._gen) this._sub.textContent = this._t.timeline_failed;
       console.warn("surveillance-station-card", err);
     } finally {
-      this._loading = false;
-      this._draw();
+      if (gen === this._gen) {
+        this._loading = false;
+        this._draw();
+      }
     }
   }
 
   async _refreshTail() {
     if (!this._hass || this._entryId === undefined || !this._loaded) return;
     const now = Date.now() / 1000;
+    const gen = this._gen;
     try {
-      this._merge(await this._ws(Math.max(this._loaded.start, now - 7200), now));
+      const data = await this._ws(Math.max(this._loaded.start, now - 7200), now);
+      if (gen !== this._gen) return;
+      this._merge(data);
       this._draw();
     } catch (err) {
       /* next attempt */
@@ -440,8 +487,12 @@ class SurveillanceStationCard extends HTMLElement {
     return res.path;
   }
 
-  _playPath(t) {
-    return `/api/surveillance_station/play/${this._entryId}/${this._cameraId}/${Math.floor(t)}_${this._config.chunk}.mp4`;
+  _playPath(t, duration = this._config.chunk) {
+    return (this._playTemplate || SS_PLAY_URL)
+      .replace("{entry_id}", this._entryId)
+      .replace("{camera_id}", this._cameraId)
+      .replace("{start}", Math.floor(t))
+      .replace("{duration}", duration);
   }
 
   // ------------------------------------------------------------ view
@@ -489,8 +540,28 @@ class SurveillanceStationCard extends HTMLElement {
     this._clearLive();
   }
 
+  /** Switch to another camera of `cameras`: same moment, or live when the card was showing live. */
+  _selectCamera(i) {
+    if (i === this._cam || !this._cams[i]) return;
+    const wasLive = this._mode === "live";
+    this._resumeAt = wasLive ? null : this._cursor;
+    this._cam = i;
+    this._gen++;
+    this._recs = [];
+    this._events = [];
+    this._loaded = null;
+    this._loading = false;
+    this._evKey = undefined;
+    this._entryId = undefined;
+    this._cameraId = undefined;
+    this._stopVideo();
+    for (const btn of this.shadowRoot.querySelectorAll(".cam")) btn.classList.toggle("on", Number(btn.dataset.i) === i);
+    if (this._btnLive) this._btnLive.style.display = this._liveEntity ? "" : "none";
+    if (this._hass) this.hass = this._hass;
+  }
+
   _goLive() {
-    const ent = this._config.live_entity;
+    const ent = this._liveEntity;
     if (!ent || !this._hass) return;
     const stateObj = this._hass.states[ent];
     this._stopVideo();
@@ -546,8 +617,9 @@ class SurveillanceStationCard extends HTMLElement {
       if (this._dragging || !this._video) return;
       this._cursor = this._chunkStart + video.currentTime;
       this._draw();
-      // let the server prepare the next piece
-      if (!this._prefetched && video.duration && video.currentTime > video.duration * 0.6) {
+      // let the server prepare the next piece: after 60 % of this one, or earlier when it plays faster than it is prepared
+      const left = (video.duration - video.currentTime) / this._speed;
+      if (!this._prefetched && video.duration && (video.currentTime > video.duration * 0.6 || left < this._config.fetch_time)) {
         this._prefetched = true;
         const next = this._chunkStart + video.duration;
         if (next < Date.now() / 1000 - 15) {
@@ -609,7 +681,7 @@ class SurveillanceStationCard extends HTMLElement {
     if (this._entryId === undefined) return;
     const now = Date.now() / 1000;
     if (t >= now - 5) {
-      if (this._config.live_entity) return this._goLive();
+      if (this._liveEntity) return this._goLive();
       t = now - 30;
     }
     t = Math.max(t, (this._recs[0] && this._recs[0][0]) || t);
@@ -635,7 +707,7 @@ class SurveillanceStationCard extends HTMLElement {
     }
     let url;
     try {
-      url = await this._sign(this._playPath(this._chunkStart));
+      url = await this._sign(this._playPath(this._chunkStart, continued ? this._config.chunk : this._config.first_chunk || this._config.chunk));
     } catch (err) {
       return this._setMsg(this._t.sign_failed);
     }
@@ -796,7 +868,7 @@ class SurveillanceStationCard extends HTMLElement {
 
   _updatePtz() {
     if (!this._ptz || !this._hass) return;
-    const st = this._hass.states[this._config.entity];
+    const st = this._hass.states[this._entity];
     const show = this._config.ptz !== false && this._mode === "live" && !!st?.attributes?.ptz;
     this._ptz.hidden = !show;
     if (!show) return;
