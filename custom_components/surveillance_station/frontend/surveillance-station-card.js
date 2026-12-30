@@ -1,5 +1,5 @@
 /* Surveillance Station card: live view + scrollable timeline like DS cam. */
-const SS_CARD_VERSION = "0.4.6-jp.1";
+const SS_CARD_VERSION = "0.4.6-jp.2";
 // English defaults. Translations live in ./translations/<language>.json (contributions welcome).
 const SS_EN = {
   title: "Camera",
@@ -21,6 +21,7 @@ const SS_EN = {
   sign_failed: "Could not sign the playback URL",
   fetching: "Fetching recording…",
   no_recording: "No recording at this time",
+  codec_unsupported: "This browser cannot play the recording's video format (probably H.265). Try another browser or the app, or let the server convert it to H.264.",
   not_found: "{entity} not found",
   unmute: "Tap for sound",
   sound: "Sound on/off",
@@ -646,6 +647,8 @@ class SurveillanceStationCard extends HTMLElement {
         if (!r.ok && ct.startsWith("text/plain")) {
           const body = (await r.text()).trim();
           if (body && body.length < 200) text = body;
+        } else if (r.ok && ct.startsWith("video/") && video.error && video.error.code === 4) {
+          text = this._t.codec_unsupported; // the server sent a video the browser has no decoder for
         }
       } catch (e) { /* ignore */ }
       if (url !== this._curUrl) return;

@@ -10,6 +10,7 @@ Each release on GitHub uses the section of its version as release notes.
 - `cameras`: one card for several cameras, with buttons to switch between them at the same moment.
 - `first_chunk` and `fetch_time`: a short first piece after a jump, and the next piece requested early when playing fast.
 - Czech translation of the card.
+- A browser that has no decoder for the recording's video (H.265) now gets a message that says so, not "No recording at this time" (`0.4.6-jp.2`).
 
 ## [0.4.6] - 2026-12-23
 
